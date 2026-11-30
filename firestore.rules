@@ -1,0 +1,480 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ==========================================
+    // 1. HELPER FUNCTIONS
+    // ==========================================
+    
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function currentUser() {
+      return request.auth;
+    }
+    
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isCurrentUser(username) {
+      let userDoc = get(/databases/$(database)/documents/users/$(username));
+      return isSignedIn() && userDoc != null && userDoc.data.firebaseUid == request.auth.uid;
+    }
+    
+    function isMentor(username) {
+      let userDoc = get(/databases/$(database)/documents/users/$(username));
+      return userDoc != null && userDoc.data.role == 'mentor';
+    }
+    
+    function isDisciple(username) {
+      let userDoc = get(/databases/$(database)/documents/users/$(username));
+      return userDoc != null && userDoc.data.role == 'disciple';
+    }
+
+    function isCompletedInLessonProgress(username, lessonId) {
+      let lessonProgressPath =
+          /databases/$(database)/documents/user_progress/$(username)/lesson_progress/$(lessonId);
+      return exists(lessonProgressPath) &&
+             get(lessonProgressPath).data.get('completed', false) == true;
+    }
+
+    function isCompletedLessonNote(data) {
+      let username = data.get('uid', '');
+      let lessonId = data.get('lessonId', '');
+      let userProgressPath =
+          /databases/$(database)/documents/user_progress/$(username);
+      return (lessonId is string &&
+              lessonId.size() > 0 &&
+              isCompletedInLessonProgress(username, lessonId)) ||
+             (exists(userProgressPath) &&
+              (get(userProgressPath).data.get('programCompleted', false) == true ||
+               get(userProgressPath).data.get('currentWeek', 1) >
+                   data.get('week', 1) ||
+               (get(userProgressPath).data.get('currentWeek', 1) ==
+                    data.get('week', 1) &&
+                get(userProgressPath).data.get('currentDay', 1) >
+                    data.get('day', 1))));
+    }
+
+    function canManageLessonNote(data) {
+      let username = data.get('uid', '');
+      let noteType = data.get('type', '');
+      return isCurrentUser(username) &&
+             (noteType != 'connect_notes' && noteType != 'discover_notes' ||
+              isMentor(username) ||
+              !isCompletedLessonNote(data));
+    }
+
+    // Relationship check: Is the authenticated user the mentor for this disciple?
+    function isMyDisciple(discipleUsername) {
+      let discipleDoc = get(/databases/$(database)/documents/users/$(discipleUsername));
+      return discipleDoc != null && discipleDoc.data.mentorId != '' && isCurrentUser(discipleDoc.data.mentorId);
+    }
+
+    function isFamilyMentor(familyId) {
+      return isSignedIn() &&
+             familyId is string &&
+             familyId != '' &&
+             exists(/databases/$(database)/documents/elijah_families/$(familyId)) &&
+             isCurrentUser(get(/databases/$(database)/documents/elijah_families/$(familyId)).data.get('mentorId', ''));
+    }
+
+    function isMentorForFamilyDisciple(username) {
+      let disciplePath = /databases/$(database)/documents/users/$(username);
+      return isSignedIn() &&
+             exists(disciplePath) &&
+             get(disciplePath).data.get('mentorConnected', false) == true &&
+             isFamilyMentor(get(disciplePath).data.get('elijahFamilyId', ''));
+    }
+
+    function isAllowedMentorProgressUpdate(username) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return isMentorForFamilyDisciple(username) &&
+             changed.hasOnly([
+               'currentWeek',
+               'currentDay',
+               'currentLessonId',
+               'completedLessons',
+               'totalLessonsCompleted',
+               'completedWeeks',
+               'completionPercentage',
+               'programProgress',
+               'lastCompletedDate',
+               'lastCompletedAt',
+               'programCompleted',
+               'programCompletedAt',
+               'updatedAt'
+             ]);
+    }
+
+    function isMentorProgressProfileUpdate(username) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let regularProgressUpdate = changed.hasOnly([
+        'currentWeek',
+        'currentDay',
+        'completedWeeks',
+        'updatedAt'
+      ]);
+      let graduationUpdate =
+          changed.hasOnly([
+            'currentWeek',
+            'currentDay',
+            'completedWeeks',
+            'updatedAt',
+            'userType',
+            'role',
+            'hasCompletedJourney',
+            'mentorAvailable',
+            'mentorProfileCompleted',
+            'disciplesMentored',
+            'familiesConnected',
+            'activeDisciplesCount',
+            'activeFamiliesCount',
+            'mentorRating',
+            'currentDiscipleCount',
+            'maxDiscipleCapacity',
+            'mentorJoinedAt'
+          ]) &&
+          request.resource.data.get('role', '') == 'mentor' &&
+          request.resource.data.get('userType', '') == 'mentor' &&
+          request.resource.data.get('hasCompletedJourney', false) == true &&
+          request.resource.data.get('mentorAvailable', true) == false;
+      return isMentorForFamilyDisciple(username) &&
+             (regularProgressUpdate || graduationUpdate);
+    }
+
+    // Profile updates must never overwrite identity or security fields
+    function isSafeProfileUpdate() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      return !affected.hasAny([
+        'role',
+        'firebaseUid',
+        'passwordHash',
+        'salt',
+        'securityAnswers',
+        'isActive',
+        'accountDeactivatedAt'
+      ]);
+    }
+
+    // ==========================================
+    // 2. USER PROFILE
+    // ==========================================
+    match /users/{username} {
+      allow read: if (isSignedIn() && resource.data.get('firebaseUid', '') == request.auth.uid) || 
+                     (resource.data.get('mentorId', '') != '' && isCurrentUser(resource.data.mentorId)) || 
+                     (isSignedIn() && resource.data.get('role', '') == 'mentor' && resource.data.get('isActive', false) == true) ||
+                     (isSignedIn() && resource.data.get('role', '') == 'disciple') ||
+                     isAdmin();
+      allow update: if (isSignedIn() && resource.data.get('firebaseUid', '') == request.auth.uid && isSafeProfileUpdate()) || 
+                     isAdmin() ||
+                     isMentorProgressProfileUpdate(username) ||
+                     (isSignedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mentorConnected', 'journeyType', 'mentorId', 'mentorName', 'mentorConnectedAt', 'mentorRequestStatus', 'mentorAcceptanceSeen', 'updatedAt', 'communityId', 'familyIds', 'flockIds', 'elijahFamilyId'])) ||
+                     (isSignedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeDisciplesCount']));
+      allow create, delete: if isAdmin();
+      
+      match /{document=**} {
+        allow read, write: if (isSignedIn() && get(/databases/$(database)/documents/users/$(username)).data.firebaseUid == request.auth.uid) || isAdmin();
+      }
+    }
+
+    // ==========================================
+    // 3. ADMIN PORTAL
+    // ==========================================
+    match /admins/{uid} {
+      allow read: if isSignedIn() && request.auth.uid == uid;
+      allow write: if false; // Managed exclusively via CLI / Firebase Console
+    }
+
+    // Global Collections managed by Admin, read by anyone signed in
+    match /lessons/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+      match /{document=**} {
+        allow read: if isSignedIn();
+        allow write: if isAdmin();
+      }
+    }
+
+    match /events/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    
+    match /journeys/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    
+    match /settings/{id} {
+      allow read: if isSignedIn() || id == 'privacy' || id == 'terms';
+      allow write: if isAdmin();
+      match /{document=**} {
+        allow read: if isSignedIn();
+        allow write: if isAdmin();
+      }
+    }
+    
+    match /community_updates/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    
+    match /import_history/{id} {
+      allow read, write: if isAdmin();
+    }
+    
+    match /broadcast_notifications/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    
+    match /reports/{id} {
+      allow read, write: if isAdmin();
+    }
+
+    match /feedback/{feedbackId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn() &&
+                    request.resource.data.keys().hasOnly([
+                      'feedbackId',
+                      'uid',
+                      'name',
+                      'username',
+                      'rating',
+                      'category',
+                      'categoryLabel',
+                      'message',
+                      'createdAt'
+                    ]) &&
+                    request.resource.data.keys().hasAll([
+                      'feedbackId',
+                      'uid',
+                      'name',
+                      'username',
+                      'rating',
+                      'category',
+                      'categoryLabel',
+                      'message',
+                      'createdAt'
+                    ]) &&
+                    request.resource.data.get('feedbackId', '') == feedbackId &&
+                    request.resource.data.get('uid', '') == request.auth.uid &&
+                    request.resource.data.get('name', '') is string &&
+                    request.resource.data.get('name', '').size() > 0 &&
+                    request.resource.data.get('name', '').size() <= 150 &&
+                    request.resource.data.get('username', '') is string &&
+                    request.resource.data.get('username', '').size() > 0 &&
+                    request.resource.data.get('username', '').size() <= 80 &&
+                    isCurrentUser(request.resource.data.get('username', '')) &&
+                    request.resource.data.get('name', '') ==
+                      get(/databases/$(database)/documents/users/$(request.resource.data.get('username', '')))
+                        .data.get('fullName', '') &&
+                    request.resource.data.get('rating', 0) is int &&
+                    request.resource.data.get('rating', 0) >= 1 &&
+                    request.resource.data.get('rating', 0) <= 5 &&
+                    request.resource.data.get('category', '') in [
+                      'app_experience',
+                      'bible_lessons',
+                      'mentor_experience',
+                      'technical_issue',
+                      'other_suggestions'
+                    ] &&
+                    request.resource.data.get('categoryLabel', '') is string &&
+                    request.resource.data.get('message', '') is string &&
+                    request.resource.data.get('message', '').size() > 0 &&
+                    request.resource.data.get('message', '').size() <= 2000 &&
+                    request.resource.data.get('createdAt', null) == request.time;
+      allow update, delete: if false;
+    }
+    
+    match /audit_logs/{id} {
+      allow read: if isAdmin();
+      allow write: if isSignedIn();
+    }
+
+    // Security Questions (Public for signup flow)
+    match /security_questions/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ==========================================
+    // 4 & 5. MENTOR & DISCIPLE DATA
+    // ==========================================
+    
+    // User Progress (Keyed by username)
+    match /user_progress/{username} {
+      allow read: if isCurrentUser(username) ||
+                     isMyDisciple(username) ||
+                     isMentorForFamilyDisciple(username) ||
+                     isAdmin();
+      allow update: if isCurrentUser(username) ||
+                       isAllowedMentorProgressUpdate(username) ||
+                       isAdmin();
+      allow delete: if isCurrentUser(username) || isAdmin();
+      allow create: if isCurrentUser(request.resource.data.get('uid', '')) ||
+                       (isMentorForFamilyDisciple(username) &&
+                        request.resource.data.keys().hasOnly([
+                          'uid',
+                          'journeyType',
+                          'currentWeek',
+                          'currentDay',
+                          'currentLessonId',
+                          'completedLessons',
+                          'totalLessonsCompleted',
+                          'completedWeeks',
+                          'completionPercentage',
+                          'programProgress',
+                          'dayStreak',
+                          'lastCompletedDate',
+                          'lastCompletedAt',
+                          'lastActiveAt',
+                          'totalMinutesSpent',
+                          'programCompleted',
+                          'programCompletedAt',
+                          'startedAt',
+                          'updatedAt'
+                        ])) ||
+                       isAdmin();
+      match /{document=**} {
+        allow read, write: if isCurrentUser(username) ||
+                              isMentorForFamilyDisciple(username) ||
+                              isAdmin();
+      }
+    }
+
+    // Lesson Completions
+    match /lesson_completions/{id} {
+      allow read: if isCurrentUser(resource.data.get('uid', '')) || isMyDisciple(resource.data.get('uid', '')) || isAdmin();
+      allow update, delete: if isCurrentUser(resource.data.get('uid', '')) || isAdmin();
+      allow create: if isCurrentUser(request.resource.data.get('uid', '')) || isAdmin();
+    }
+
+    // Journals (Strictly isolated to owner)
+    match /journals/{id} {
+      allow read: if (resource == null && isSignedIn()) ||
+                     isCurrentUser(resource.data.get('uid', '')) ||
+                     isAdmin();
+      allow update, delete: if canManageLessonNote(resource.data) || isAdmin();
+      allow create: if canManageLessonNote(request.resource.data) || isAdmin();
+    }
+
+    // Attendance documents are owned by the mentor assigned to their family.
+    // Allow signed-in reads of missing documents so create transactions can check existence.
+    match /attendance/{id} {
+      allow read: if isSignedIn() &&
+                  (resource == null ||
+                   isFamilyMentor(resource.data.get('familyId', '')) ||
+                   resource.data.get('discipleFirebaseUids', [])
+                     .hasAny([request.auth.uid]) ||
+                   isAdmin());
+      allow create: if isFamilyMentor(request.resource.data.get('familyId', '')) || isAdmin();
+      allow update: if isAdmin() ||
+                    (isFamilyMentor(resource.data.get('familyId', '')) &&
+                     request.resource.data.get('familyId', '') == resource.data.get('familyId', ''));
+      allow delete: if isFamilyMentor(resource.data.get('familyId', '')) || isAdmin();
+    }
+
+    // Notifications
+    match /notifications/{id} {
+      allow read, update, delete: if isCurrentUser(resource.data.get('uid', '')) || isAdmin();
+      allow create: if isSignedIn();
+    }
+
+    // Reminders
+    match /reminders/{id} {
+      allow read, update, delete: if isCurrentUser(resource.data.get('uid', '')) || isAdmin();
+      allow create: if isCurrentUser(request.resource.data.get('uid', '')) || isAdmin();
+      match /{document=**} {
+        allow read, write: if isAdmin(); 
+      }
+    }
+
+    // Elijah Families / Mentor Invites (Mentor management)
+    match /elijah_families/{id} {
+      allow read: if isSignedIn();
+      allow update, delete: if (isSignedIn() && isCurrentUser(resource.data.get('mentorId', ''))) || isAdmin();
+      allow create: if (isSignedIn() && isCurrentUser(request.resource.data.get('mentorId', ''))) || isAdmin();
+    }
+    
+    match /family_active_lessons/{id} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn();
+    }
+
+    match /mentor_invites/{id} {
+      allow read, write: if isSignedIn(); 
+    }
+    
+    match /family_chats/{id} {
+      allow read, write: if isSignedIn();
+      match /participants/{userId} {
+        allow read, write: if isSignedIn();
+      }
+
+      match /messages/{messageId} {
+        allow read, create: if isSignedIn();
+        allow update, delete: if false; // Soft deletes / immutable only
+      }
+    }
+
+    match /special_session_requests/{requestId} {
+      allow read: if isSignedIn() &&
+                  (resource == null ||
+                   isCurrentUser(resource.data.get('discipleId', '')) ||
+                   isCurrentUser(resource.data.get('mentorId', '')) ||
+                   isAdmin());
+      allow create: if isSignedIn() &&
+                    isCurrentUser(request.resource.data.get('discipleId', '')) &&
+                    request.resource.data.get('status', '') == 'pending' &&
+                    get(/databases/$(database)/documents/users/$(request.resource.data.get('discipleId', '')))
+                      .data.get('elijahFamilyId', '') ==
+                        request.resource.data.get('familyId', '') &&
+                    get(/databases/$(database)/documents/elijah_families/$(request.resource.data.get('familyId', '')))
+                      .data.get('mentorId', '') ==
+                        request.resource.data.get('mentorId', '');
+      allow update: if isSignedIn() &&
+                    request.resource.data.get('familyId', '') ==
+                      resource.data.get('familyId', '') &&
+                    request.resource.data.get('discipleId', '') ==
+                      resource.data.get('discipleId', '') &&
+                    ((isCurrentUser(resource.data.get('mentorId', '')) &&
+                      request.resource.data.diff(resource.data).affectedKeys()
+                        .hasOnly(['status', 'scheduledAt', 'startedAt', 'completedAt', 'updatedAt']) &&
+                      ((resource.data.get('status', '') == 'pending' &&
+                        request.resource.data.get('status', '') in ['scheduled', 'rejected']) ||
+                       (resource.data.get('status', '') == 'scheduled' &&
+                        request.resource.data.get('status', '') == 'started') ||
+                       (resource.data.get('status', '') == 'started' &&
+                        request.resource.data.get('status', '') == 'completed'))) ||
+                     (isCurrentUser(resource.data.get('discipleId', '')) &&
+                      resource.data.get('status', '') in ['rejected', 'completed'] &&
+                      request.resource.data.get('status', '') == 'pending' &&
+                      request.resource.data.diff(resource.data).affectedKeys()
+                        .hasOnly(['status', 'requestedAt', 'scheduledAt', 'startedAt', 'completedAt', 'updatedAt'])));
+      allow delete: if isAdmin();
+    }
+
+    // Lesson Participant Responses
+    match /lesson_participant_responses/{id} {
+      allow read: if isSignedIn() &&
+                  (resource == null ||
+                   isCurrentUser(resource.data.get('discipleId', '')) ||
+                   isMyDisciple(resource.data.get('discipleId', '')) ||
+                   isFamilyMentor(resource.data.get('familyId', '')) ||
+                   isAdmin());
+      allow update, delete: if isCurrentUser(resource.data.get('discipleId', '')) || isAdmin();
+      allow create: if isCurrentUser(request.resource.data.get('discipleId', '')) || isAdmin();
+    }
+
+    // ==========================================
+    // 6. DENY EVERYTHING ELSE
+    // ==========================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
